@@ -1729,34 +1729,45 @@ vg_search_record(__global uint *found, uint *hash,
  * each negation/endomorphism candidate, not the projective inversion.
  */
 void
-point_affine(bignum *x_out, int *oddbit,
-	     __global bn_word *xy, __global bn_word *zip)
+point_affine_xy(bignum *x_out, bignum *y_out, int *oddbit,
+		__global bn_word *xy, __global bn_word *zip)
 {
 	bignum c, zi, zzi;
 
-#define pa_inner_1(i)	zi.d[i] = zip[i*ACCESS_STRIDE];
-	bn_unroll(pa_inner_1);
+#define pa_xy_inner_1(i)	zi.d[i] = zip[i*ACCESS_STRIDE];
+	bn_unroll(pa_xy_inner_1);
 
 	bn_mul_mont(&zzi, &zi, &zi);  /* 1 / Z^2 */
 
-#define pa_inner_2(i)	c.d[i] = xy[i*ACCESS_STRIDE];
-	bn_unroll(pa_inner_2);
+#define pa_xy_inner_2(i)	c.d[i] = xy[i*ACCESS_STRIDE];
+	bn_unroll(pa_xy_inner_2);
 
 	bn_mul_mont(&c, &c, &zzi);  /* X / Z^2 */
 	bn_from_mont(&c, &c);
 
-#define pa_inner_x(i)	x_out->d[i] = c.d[i];
-	bn_unroll(pa_inner_x);
+#define pa_xy_inner_x(i)	x_out->d[i] = c.d[i];
+	bn_unroll(pa_xy_inner_x);
 
 	bn_mul_mont(&zzi, &zzi, &zi);  /* 1 / Z^3 */
 
-#define pa_inner_4(i)	c.d[i] = xy[(ACCESS_STRIDE/2) + i*ACCESS_STRIDE];
-	bn_unroll(pa_inner_4);
+#define pa_xy_inner_4(i)	c.d[i] = xy[(ACCESS_STRIDE/2) + i*ACCESS_STRIDE];
+	bn_unroll(pa_xy_inner_4);
 
 	bn_mul_mont(&c, &c, &zzi);  /* Y / Z^3 */
 	bn_from_mont(&c, &c);
 
+#define pa_xy_inner_y(i)	y_out->d[i] = c.d[i];
+	bn_unroll(pa_xy_inner_y);
+
 	*oddbit = bn_is_odd(c) ? 1 : 0;
+}
+
+void
+point_affine(bignum *x_out, int *oddbit,
+	     __global bn_word *xy, __global bn_word *zip)
+{
+	bignum ytmp;
+	point_affine_xy(x_out, &ytmp, oddbit, xy, zip);
 }
 
 /*
@@ -1810,6 +1821,89 @@ hash_ec_point_compressed_x(uint *hash_out, bignum *xaff, int oddbit)
 	ripemd160_block(hash_out, hash2);
 }
 
+
+void
+bn_mod_neg_field(bignum *r, bignum *a)
+{
+	bignum p;
+
+	if (bn_is_zero((*a))) {
+#define bn_mod_neg_zero(i)	r->d[i] = 0;
+		bn_unroll(bn_mod_neg_zero);
+		return;
+	}
+
+#define bn_mod_neg_load_p(i)	p.d[i] = modulus[i];
+	bn_unroll(bn_mod_neg_load_p);
+	bn_usub(r, &p, a);  /* p - a, valid because 0 < a < p for curve Y */
+}
+
+/*
+ * Hash160 of an uncompressed pubkey built from affine coordinates:
+ *   04 || X || Y
+ * X and Y are expected in normal, de-Montgomery, little-endian bignum form.
+ * This mirrors the original uncompressed path in hash_ec_point(), but lets
+ * the caller supply P, -P, phi(P), -phi(P), phi^2(P), or -phi^2(P) without
+ * recalculating the projective->affine conversion for each candidate.
+ */
+void
+hash_ec_point_uncompressed_xy(uint *hash_out, bignum *xaff, bignum *yaff)
+{
+	uint hash1[16], hash2[16];
+	bn_word wh, wl;
+
+	wh = 0x00000004;  /* uncompressed pubkey prefix */
+
+#define hux_inner_x(i)					\
+	wl = wh;						\
+	wh = xaff->d[(BN_NWORDS - 1) - i];		\
+	hash1[i] = (wl << 24) | (wh >> 8);
+	bn_unroll(hux_inner_x);
+
+#define hux_inner_y(i)					\
+	wl = wh;						\
+	wh = yaff->d[(BN_NWORDS - 1) - i];		\
+	hash1[BN_NWORDS + i] = (wl << 24) | (wh >> 8);
+	bn_unroll(hux_inner_y);
+
+	/* First 64 bytes of 65-byte pubkey */
+	sha2_256_init(hash2);
+	sha2_256_block(hash2, hash1);
+
+	/* Last byte of Y plus SHA-256 padding */
+	hash1[0] = wh << 24 | 0x800000;
+	hash1[1] = 0;
+	hash1[2] = 0;
+	hash1[3] = 0;
+	hash1[4] = 0;
+	hash1[5] = 0;
+	hash1[6] = 0;
+	hash1[7] = 0;
+	hash1[8] = 0;
+	hash1[9] = 0;
+	hash1[10] = 0;
+	hash1[11] = 0;
+	hash1[12] = 0;
+	hash1[13] = 0;
+	hash1[14] = 0;
+	hash1[15] = 65 * 8;
+	sha2_256_block(hash2, hash1);
+
+#define hux_inner_6(i)	hash2[i] = bswap32(hash2[i]);
+	hash256_unroll(hux_inner_6);
+
+	hash2[8] = bswap32(0x80000000);
+	hash2[9] = 0;
+	hash2[10] = 0;
+	hash2[11] = 0;
+	hash2[12] = 0;
+	hash2[13] = 0;
+	hash2[14] = 32 * 8;
+	hash2[15] = 0;
+	ripemd160_init(hash_out);
+	ripemd160_block(hash_out, hash2);
+}
+
 __kernel void
 hash_ec_point_search_prefix(__global uint *found,
 			    __global bn_word *points_in,
@@ -1834,53 +1928,83 @@ hash_ec_point_search_prefix(__global uint *found,
 		hash_ec_point_eth(hash, points_in, z_heap);
 		matched = vg_search_record(found, hash, target_table,
 					   ntargets, cell, 0);
-	} else if (!compressed_address) {
+	} else if (!(dual_negation || glv_endo)) {
+		/* Legacy single-candidate path when branch expansion is disabled. */
 		hash_ec_point(hash, points_in, z_heap, 0, 0);
 		matched = vg_search_record(found, hash, target_table,
 					   ntargets, cell, 0);
 	} else {
 		/*
-		 * Compressed path: convert to affine ONCE, then reuse the
-		 * affine X / Y-parity across every negation and endomorphism
-		 * candidate. Only the (cheap) beta multiply and the
-		 * (unavoidable) hashing repeat per candidate.
+		 * Full DUAL/GLV path: convert to affine ONCE, then reuse affine
+		 * coordinates across every negation and endomorphism candidate.
 		 *
-		 * Up to 6 candidates per point: {+-P, +-phiP, +-phi^2P}, with
-		 *   phi(P)   = (beta*x,   y) = (lambda  * k)G
-		 *   phi^2(P) = (beta^2*x, y) = (lambda^2* k)G
-		 * Branch tag is recovered host-side; see found[1] encoding.
+		 * Compressed candidates:
+		 *   P        -> 02/03 || X
+		 *   -P       -> 03/02 || X
+		 *   phi(P)   -> 02/03 || beta*X
+		 *   -phi(P)  -> 03/02 || beta*X
+		 *   phi^2(P) -> 02/03 || beta^2*X
+		 *
+		 * Uncompressed candidates:
+		 *   P        -> 04 || X        || Y
+		 *   -P       -> 04 || X        || (p-Y)
+		 *   phi(P)   -> 04 || beta*X   || Y
+		 *   -phi(P)  -> 04 || beta*X   || (p-Y)
+		 *   phi^2(P) -> 04 || beta^2*X || Y
 		 */
-		bignum xaff, xb, betabn;
+		bignum xaff, yaff, yneg, xb, betabn;
 		int oddy;
 
-		point_affine(&xaff, &oddy, points_in, z_heap);
+		point_affine_xy(&xaff, &yaff, &oddy, points_in, z_heap);
+		if (dual_negation)
+			bn_mod_neg_field(&yneg, &yaff);
 
-		/* P (normal) */
-		hash_ec_point_compressed_x(hash, &xaff, oddy);
-		matched = vg_search_record(found, hash, target_table,
-					   ntargets, cell, 0);
-
-		/* -P (negated): same X, flipped parity */
-		if (dual_negation && !matched) {
-			hash_ec_point_compressed_x(hash, &xaff, oddy ^ 1);
+		if (compressed_address) {
+			/* P (normal) */
+			hash_ec_point_compressed_x(hash, &xaff, oddy);
 			matched = vg_search_record(found, hash, target_table,
-						   ntargets, cell, NEG_TAG);
+						   ntargets, cell, 0);
+
+			/* -P (negated): same X, flipped parity */
+			if (dual_negation && !matched) {
+				hash_ec_point_compressed_x(hash, &xaff, oddy ^ 1);
+				matched = vg_search_record(found, hash, target_table,
+							   ntargets, cell, NEG_TAG);
+			}
+		} else {
+			/* P (normal), uncompressed */
+			hash_ec_point_uncompressed_xy(hash, &xaff, &yaff);
+			matched = vg_search_record(found, hash, target_table,
+						   ntargets, cell, 0);
+
+			/* -P (negated): same X, Y -> p-Y */
+			if (dual_negation && !matched) {
+				hash_ec_point_uncompressed_xy(hash, &xaff, &yneg);
+				matched = vg_search_record(found, hash, target_table,
+							   ntargets, cell, NEG_TAG);
+			}
 		}
 
 		if (glv_endo) {
 #define ksp_load_beta(i)	betabn.d[i] = beta_mont[i];
 			bn_unroll(ksp_load_beta);
 
-			/* phi(P): X *= beta, Y parity unchanged */
+			/* phi(P): X *= beta, Y unchanged */
 			bn_mul_mont(&xb, &xaff, &betabn);
 			if (!matched) {
-				hash_ec_point_compressed_x(hash, &xb, oddy);
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yaff);
 				matched = vg_search_record(found, hash,
 						target_table, ntargets, cell,
 						ENDO_TAG(1));
 			}
 			if (dual_negation && !matched) {
-				hash_ec_point_compressed_x(hash, &xb, oddy ^ 1);
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy ^ 1);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yneg);
 				matched = vg_search_record(found, hash,
 						target_table, ntargets, cell,
 						NEG_TAG | ENDO_TAG(1));
@@ -1889,13 +2013,19 @@ hash_ec_point_search_prefix(__global uint *found,
 			/* phi^2(P): X *= beta again (incremental) */
 			bn_mul_mont(&xb, &xb, &betabn);
 			if (!matched) {
-				hash_ec_point_compressed_x(hash, &xb, oddy);
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yaff);
 				matched = vg_search_record(found, hash,
 						target_table, ntargets, cell,
 						ENDO_TAG(2));
 			}
 			if (dual_negation && !matched) {
-				hash_ec_point_compressed_x(hash, &xb, oddy ^ 1);
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy ^ 1);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yneg);
 				matched = vg_search_record(found, hash,
 						target_table, ntargets, cell,
 						NEG_TAG | ENDO_TAG(2));

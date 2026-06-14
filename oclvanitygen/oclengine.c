@@ -977,12 +977,12 @@ vg_ocl_init(vg_context_t *vcp, vg_ocl_context_t *vocp, cl_device_id did,
 	if (vcp->vc_compressed)
 		end += snprintf(optbuf + end, sizeof(optbuf) - end,
 				"-DCOMPRESSED_ADDRESS ");
-	if (vcp->vc_dual_negation && vcp->vc_compressed &&
+	if (vcp->vc_dual_negation &&
 	    (vcp->vc_addrtype != ADDR_TYPE_ETH) &&
 	    !vcp->vc_pubkey_base)
 		end += snprintf(optbuf + end, sizeof(optbuf) - end,
 				"-DDUAL_NEGATION ");
-	if (vcp->vc_glv_endo && vcp->vc_compressed &&
+	if (vcp->vc_glv_endo &&
 	    (vcp->vc_addrtype != ADDR_TYPE_ETH) &&
 	    !vcp->vc_pubkey_base)
 		end += snprintf(optbuf + end, sizeof(optbuf) - end,
