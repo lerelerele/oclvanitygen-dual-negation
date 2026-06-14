@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Vanitygen, vanity bitcoin address generator
  * Copyright (C) 2011 <samr7@cs.washington.edu>
  *
@@ -982,6 +982,11 @@ vg_ocl_init(vg_context_t *vcp, vg_ocl_context_t *vocp, cl_device_id did,
 	    !vcp->vc_pubkey_base)
 		end += snprintf(optbuf + end, sizeof(optbuf) - end,
 				"-DDUAL_NEGATION ");
+	if (vcp->vc_glv_endo && vcp->vc_compressed &&
+	    (vcp->vc_addrtype != ADDR_TYPE_ETH) &&
+	    !vcp->vc_pubkey_base)
+		end += snprintf(optbuf + end, sizeof(optbuf) - end,
+				"-DGLV_ENDO ");
 	if (vcp->vc_addrtype == ADDR_TYPE_ETH)
 		end += snprintf(optbuf + end, sizeof(optbuf) - end,
 				"-DADDR_TYPE_ETH ");
@@ -1723,6 +1728,81 @@ out:
 	return ok;
 }
 
+/*
+ * Generalized branch key recovery for the GLV-endomorphism kernel.
+ *
+ * A hit on branch (endo_power e, negate) means the GPU matched the point
+ *   (+- lambda^e) * k * G
+ * so the private key to output is (+- lambda^e * k) mod n. This helper
+ * temporarily rewrites vxcp->vxc_key accordingly; caller restores it via
+ * vg_ocl_restore_private_key(). endo_power 0 + negate reproduces the
+ * legacy dual-negation (n - k) case exactly.
+ */
+static int
+vg_ocl_transform_current_key(vg_exec_context_t *vxcp, BIGNUM *saved_priv,
+			     int endo_power, int negate)
+{
+	const EC_GROUP *pgroup;
+	const BIGNUM *cur_priv;
+	BIGNUM *order = NULL, *lambda = NULL, *t = NULL;
+	EC_POINT *pubkey = NULL;
+	int ok = 0, e;
+
+	pgroup = EC_KEY_get0_group(vxcp->vxc_key);
+	cur_priv = EC_KEY_get0_private_key(vxcp->vxc_key);
+	if (!pgroup || !cur_priv)
+		return 0;
+
+	if (!BN_copy(saved_priv, cur_priv))
+		return 0;
+
+	order = BN_new();
+	lambda = BN_new();
+	t = BN_new();
+	if (!order || !lambda || !t)
+		goto out_no_pub;
+
+	if (!EC_GROUP_get_order(pgroup, order, vxcp->vxc_bnctx))
+		goto out_no_pub;
+
+	/* secp256k1 GLV lambda: cube root of unity mod n */
+	if (!BN_hex2bn(&lambda,
+	    "5363AD4CC05C30E0A5261C028812645A122E22EA20816678DF02967C1B23BD72"))
+		goto out_no_pub;
+
+	if (!BN_copy(t, cur_priv))
+		goto out_no_pub;
+
+	for (e = 0; e < endo_power; e++) {
+		if (!BN_mod_mul(t, t, lambda, order, vxcp->vxc_bnctx))
+			goto out_no_pub;
+	}
+	if (negate) {
+		if (!BN_mod_sub(t, order, t, order, vxcp->vxc_bnctx))
+			goto out_no_pub;
+	}
+
+	pubkey = EC_POINT_new(pgroup);
+	if (!pubkey)
+		goto out_no_pub;
+
+	if (!EC_KEY_set_private_key(vxcp->vxc_key, t))
+		goto out;
+	if (!EC_POINT_mul(pgroup, pubkey, t, NULL, NULL, vxcp->vxc_bnctx))
+		goto out;
+	if (!EC_KEY_set_public_key(vxcp->vxc_key, pubkey))
+		goto out;
+
+	ok = 1;
+out:
+	EC_POINT_free(pubkey);
+out_no_pub:
+	BN_free(order);
+	BN_free(lambda);
+	BN_free(t);
+	return ok;
+}
+
 static int
 vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 {
@@ -1732,6 +1812,7 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 	uint32_t *ocl_found_out;
 	uint32_t found_delta, found_target;
 	int found_negated = 0;
+	int found_endo = 0;
 	int orig_delta;//, tablesize;
 	int res = 0;
 
@@ -1747,11 +1828,14 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 	found_delta = ocl_found_out[0];
 	found_target = ocl_found_out[1];
 	found_negated = ((found_target & 0x80000000U) != 0);
-	found_target &= 0x7fffffffU;
+	found_endo = (int)((found_target >> 29) & 3U);
+	found_target &= 0x1fffffffU;
 
 	if ((found_delta != 0xffffffff) && (vcp->vc_verbose > 0)) {
-		fprintf(stderr, "Dual-negation branch: %s\n",
-			found_negated ? "NEGATED" : "NORMAL");
+		fprintf(stderr, "Branch: %s%s\n",
+			found_negated ? "NEGATED" : "NORMAL",
+			(found_endo == 1) ? " phi(lambda)" :
+			(found_endo == 2) ? " phi^2(lambda^2)" : "");
 	}
 
 	if (found_delta != 0xffffffff) {
@@ -1760,9 +1844,11 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 		vxcp->vxc_delta += found_delta;
 		vg_exec_context_calc_address(vxcp); // compute hash using CPU, save result into vxcp->vxc_binres
 
-		if (found_negated) {
-			if (!vg_ocl_negate_current_key(vxcp, vxcp->vxc_bntmp)) {
-				fprintf(stderr, "ERROR: could not compute n-k for dual-negation hit\n");
+		if (found_negated || found_endo) {
+			if (!vg_ocl_transform_current_key(vxcp,
+					vxcp->vxc_bntmp,
+					found_endo, found_negated)) {
+				fprintf(stderr, "ERROR: could not recover private key for branch hit\n");
 				goto out;
 			}
 			vg_exec_context_calc_address(vxcp);
@@ -1794,7 +1880,10 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 			 * the pattern list.  Hmm.
 			 */
 //			tablesize = ocl_found_out[2];
-			fprintf(stderr, "Match idx: %d%s\n", found_target, found_negated ? " NEGATED" : "");
+			fprintf(stderr, "Match idx: %d%s%s\n", found_target,
+				found_negated ? " NEGATED" : "",
+				(found_endo == 1) ? " ENDO1" :
+				(found_endo == 2) ? " ENDO2" : "");
 			fprintf(stderr, "CPU hash: ");
 			if (vcp->vc_addrtype == ADDR_TYPE_ETH) {
 				fdumphex(stderr, vxcp->vxc_binres, 20);
@@ -1810,9 +1899,9 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 			res = 1;
 		}
 
-		if (found_negated) {
+		if (found_negated || found_endo) {
 			if (!vg_ocl_restore_private_key(vxcp, vxcp->vxc_bntmp))
-				fprintf(stderr, "WARNING: could not restore key after dual-negation hit\n");
+				fprintf(stderr, "WARNING: could not restore key after branch hit\n");
 		}
 	} else {
 		vxcp->vxc_delta += (vocp->voc_ocl_cols * vocp->voc_ocl_rows);
@@ -2976,3 +3065,4 @@ vg_ocl_context_free(vg_ocl_context_t *vocp)
 	vg_ocl_del(vocp);
 	free(vocp);
 }
+

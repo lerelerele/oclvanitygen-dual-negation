@@ -99,6 +99,7 @@ enum vg_format {
 struct _vg_context_s {
 	int			vc_compressed;
 	int			vc_dual_negation;
+	int			vc_glv_endo;
 	int			vc_addrtype;
 	int			vc_privtype;
 	unsigned long		vc_npatterns;

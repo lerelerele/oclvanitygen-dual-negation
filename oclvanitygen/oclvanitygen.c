@@ -75,6 +75,7 @@ usage(const char *name)
 "-Y <version>  Specify private key version (-X provides public key)\n"
 "-F <format>   Generate address with the given format (pubkey, compressed)\n"
 "--dual-negation  Check compressed P and -P per ECC point; emits n-k for negated hits\n"
+"--glv-endo       Also check phi(P) and phi^2(P) via secp256k1 GLV endomorphism\n"
 "-P <pubkey>   Use split-key method with <pubkey> as base public key\n"
 "-e            Encrypt private keys, prompt for password\n"
 "-E <password> Encrypt private keys with <password> (UNSAFE)\n"
@@ -150,6 +151,7 @@ main(int argc, char **argv)
 	int verify_mode = 0;
 	int safe_mode = 0;
 	int dual_negation = 0;
+	int glv_endo = 0;
 	vg_context_t *vcp = NULL;
 	vg_ocl_context_t *vocp = NULL;
 	EC_POINT *pubkey_base = NULL;
@@ -179,6 +181,14 @@ main(int argc, char **argv)
 		if (!strcmp(argv[i], "--dual-negation")) {
 			int j;
 			dual_negation = 1;
+			for (j = i; j < argc - 1; j++)
+				argv[j] = argv[j + 1];
+			argc--;
+			i--;
+		}
+		else if (!strcmp(argv[i], "--glv-endo")) {
+			int j;
+			glv_endo = 1;
 			for (j = i; j < argc - 1; j++)
 				argv[j] = argv[j + 1];
 			argc--;
@@ -540,6 +550,7 @@ main(int argc, char **argv)
 
 	vcp->vc_compressed = compressed;
 	vcp->vc_dual_negation = dual_negation;
+	vcp->vc_glv_endo = glv_endo;
 	vcp->vc_verbose = verbose;
 	vcp->vc_result_file = result_file;
 	vcp->vc_remove_on_match = remove_on_match;
