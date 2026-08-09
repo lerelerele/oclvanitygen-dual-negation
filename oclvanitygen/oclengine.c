@@ -1678,8 +1678,15 @@ vg_ocl_gethash_check(vg_ocl_context_t *vocp, int slot)
 		}
 
 		res = test_func(vxcp);
-		if (res)
+		if (res) {
+			/*
+			 * A match consolidates the key and resets vxc_delta.
+			 * Keep the cursor aligned with the next, already queued,
+			 * OpenCL slot.
+			 */
+			vxcp->vxc_delta = round - i;
 			break;
+		}
 	}
 
 	vg_ocl_unmap_arg_buffer(vocp, slot, 0, ocl_hashes_out);
@@ -1959,7 +1966,10 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 	int found_negated = 0;
 	int found_endo = 0;
 	int orig_delta;//, tablesize;
+	int round;
 	int res = 0;
+
+	round = vocp->voc_ocl_cols * vocp->voc_ocl_rows;
 
 	/* Retrieve the found indicator */
 	ocl_found_out = (uint32_t *)
@@ -1984,6 +1994,15 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 	}
 
 	if (found_delta != 0xffffffff) {
+		if (found_delta >= (uint32_t)round) {
+			fprintf(stderr,
+				"ERROR: OpenCL returned invalid match delta %u "
+				"(batch size %d)\n",
+				found_delta, round);
+			res = 2;
+			goto out;
+		}
+
 		/* GPU code claims match, verify with CPU version */
 		orig_delta = vxcp->vxc_delta;
 		vxcp->vxc_delta += found_delta;
@@ -2048,8 +2067,16 @@ vg_ocl_prefix_check(vg_ocl_context_t *vocp, int slot)
 			if (!vg_ocl_restore_private_key(vxcp, vxcp->vxc_bntmp))
 				fprintf(stderr, "WARNING: could not restore key after branch hit\n");
 		}
+
+		/*
+		 * calc_address()/test_func() consolidated the matched key and
+		 * reset vxc_delta.  The other OpenCL slot is already processing
+		 * the range immediately after this one, so restore its offset
+		 * relative to the newly consolidated key.
+		 */
+		vxcp->vxc_delta = round - (int)found_delta;
 	} else {
-		vxcp->vxc_delta += (vocp->voc_ocl_cols * vocp->voc_ocl_rows);
+		vxcp->vxc_delta += round;
 	}
 
 	out:
