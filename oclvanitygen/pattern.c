@@ -1,6 +1,10 @@
 /*
  * Vanitygen, vanity bitcoin address generator
  * Copyright (C) 2011 <samr7@cs.washington.edu>
+ * Modifications Copyright (C) 2026 Oscar Lobato (lerelerele),
+ * original contributions only. Modified in 2026.
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * Additional attribution term under GNU AGPLv3 section 7(b): see ../NOTICE.
  *
  * Vanitygen is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by

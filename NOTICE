@@ -1,0 +1,64 @@
+Copyright, license, provenance, and attribution notices
+========================================================
+
+License scope
+-------------
+
+The combined program, including the source files under `oclvanitygen/`,
+patches containing that source, and compiled binaries, is licensed under the
+GNU Affero General Public License, version 3 or any later version
+(`AGPL-3.0-or-later`). See `LICENSE`.
+
+Only files carrying an explicit `SPDX-License-Identifier: MIT` notice are
+licensed separately under the MIT License in `LICENSES/MIT.txt`. At present,
+this applies to `README.md`. The MIT License does not apply to or relicense
+upstream source code, derivative source files, patches containing upstream
+code, or compiled binaries.
+
+Provenance
+----------
+
+This work is based on the following project lineage:
+
+* Vanitygen by samr7, whose source files state
+  `Copyright (C) 2011 <samr7@cs.washington.edu>`.
+  https://github.com/samr7/vanitygen
+* Vanitygen++ by 10gic.
+  https://github.com/10gic/vanitygen-plusplus
+* The Visual Studio 2019 port by Angel Tsvetkov (AngelTs).
+  https://github.com/AngelTs/vanitygen-plusplus-ported-for-VS2019
+
+All upstream copyright and license notices remain in force.
+
+2026 modifications
+------------------
+
+Modifications made in this repository from 2026-06-14 through 2026-08-09
+include dual negation, secp256k1 GLV endomorphism and affine-coordinate reuse,
+effective progress reporting, OpenCL long-run reliability work, and related
+correctness and performance changes.
+
+Copyright (C) 2026 Oscar Lobato (lerelerele), for original contributions only.
+
+Additional attribution term (GNU AGPL version 3, section 7(b))
+----------------------------------------------------------------
+
+For copyrightable material added by Oscar Lobato and identified as such in a
+relevant source file, conveyed copies must preserve the following reasonable
+author attribution in that material or in the Appropriate Legal Notices
+displayed by a work containing it:
+
+    Dual-negation, GLV endomorphism/affine-once, effective-progress, and
+    OpenCL reliability modifications by Oscar Lobato (lerelerele), 2026.
+
+This term applies only to material for which Oscar Lobato owns, or is
+authorized to license, copyright. It does not apply to, alter, or relicense
+upstream material. It does not require advertising credit, branding,
+endorsement, or display in normal program output.
+
+Technical acknowledgment
+------------------------
+
+Thanks to Jean-Luc Pons and VanitySearch as an independent technical
+reference and inspiration for secp256k1 symmetry and endomorphism
+optimizations. No VanitySearch source code is incorporated in this work.

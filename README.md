@@ -1,4 +1,9 @@
-﻿# oclvanitygen dual-negation + GLV affine-once patch
+﻿<!--
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 Oscar Lobato (lerelerele)
+-->
+
+# oclvanitygen dual-negation + GLV affine-once patch
 
 Experimental OpenCL optimization for `oclvanitygen` / Vanitygen++ focused on secp256k1 vanity address generation.
 
@@ -294,3 +299,30 @@ Recommended production command:
 ```bash
 oclvanitygen.exe -v -F compressed --dual-negation --glv-endo -o results.txt <prefix>
 ```
+
+## License, attribution, and provenance
+
+The combined program, including the source under `oclvanitygen/`, patches
+containing that source, and compiled binaries, is licensed under
+[`AGPL-3.0-or-later`](LICENSE). The original Vanitygen notices are preserved.
+The 2026 modifications carry an additional, limited author-attribution term
+under AGPLv3 section 7(b); see [`NOTICE`](NOTICE).
+
+This `README.md` is original standalone documentation and is separately
+licensed under the [`MIT License`](LICENSES/MIT.txt). Only files carrying an
+explicit `SPDX-License-Identifier: MIT` notice use that license. MIT does not
+apply to or relicense upstream code, derivative source files, source patches,
+or binaries.
+
+Project lineage:
+
+* [Vanitygen by samr7](https://github.com/samr7/vanitygen), the original code.
+* [Vanitygen++ by 10gic](https://github.com/10gic/vanitygen-plusplus), the
+  direct extended codebase.
+* [Angel Tsvetkov's VS2019 port](https://github.com/AngelTs/vanitygen-plusplus-ported-for-VS2019),
+  used for the Windows build.
+
+Thanks to Jean-Luc Pons and
+[VanitySearch](https://github.com/JeanLucPons/VanitySearch) as an independent
+technical reference and inspiration for secp256k1 symmetry and endomorphism
+optimizations. No VanitySearch source code is incorporated here.
