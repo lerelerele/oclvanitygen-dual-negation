@@ -7,6 +7,13 @@
 *.tlog
 *.lastbuildstate
 *.oclbin
+*.exp
+*.iobj
+*.ipdb
+*.lib
+*.pch
+*.recipe
+*.FileListAbsolute.txt
 
 .vs/
 x64/
@@ -18,3 +25,11 @@ Binaries/
 host_blocks/
 *.json
 *.bak
+
+# Local search output can contain private keys.
+results*.txt
+
+# Local benchmark and research data.
+bench_*_out.txt
+bench_*_err.txt
+forensics/

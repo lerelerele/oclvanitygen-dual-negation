@@ -82,6 +82,18 @@ phi²(P)  -> 04 || beta²·X || Y
 -phi²(P) -> 04 || beta²·X || p-Y
 ```
 
+## Included overlay files
+
+Apply these files over a compatible Vanitygen++ / `oclvanitygen` source tree:
+
+- `oclvanitygen/calc_addrs.cl`
+- `oclvanitygen/oclengine.c`
+- `oclvanitygen/oclvanitygen.c`
+- `oclvanitygen/pattern.h`
+- `oclvanitygen/pattern.c`
+
+`pattern.c` contains the effective-candidate progress accounting described below.
+
 ## Usage
 
 Compressed production mode:
@@ -107,6 +119,26 @@ Uncompressed investigation mode:
 ```bash
 oclvanitygen.exe -v --dual-negation --glv-endo 1Fe
 ```
+
+## Long-run reliability
+
+The OpenCL worker includes three safeguards for unattended searches:
+
+- The command queue is recreated after every 8,192 submissions. The current pipeline is drained and its final result is checked first, then a fresh key starts on a new queue. This prevents the NVIDIA runtime from accumulating a very long queue/event history, including with small custom grids.
+- OpenCL waits report the active buffer or kernel stage (`buffer write/map/unmap`, `ec_add_grid`, `heap_invert`, or `hash/matcher`) after 10 seconds. A stage that exceeds the default 120-second watchdog exits with a non-zero status instead of hanging forever.
+- The binary modular inverse has a 4,096-step budget. Valid 256-bit inputs need fewer than 1,300 steps; if the budget is ever exhausted, a fixed-work Fermat inversion computes the same result instead of allowing one GPU work item to spin forever.
+
+The watchdog can be adjusted for unusually slow devices or custom grids:
+
+```bash
+oclvanitygen.exe --kernel-timeout 300 -v -F compressed 1Fe
+```
+
+Valid timeout values are 1 through 86,400 seconds. Existing result files are not deleted when the watchdog terminates the process, but the search itself is not checkpointed.
+
+Case-insensitive mode enumerates every upper/lower-case derivative before starting the GPU. It is limited to 24 case-swappable letters to keep shifts, indices, and OpenCL target-buffer sizes within their safe ranges. A 24-letter case-insensitive prefix already creates up to `2^24` derivatives and can consume several gigabytes of host memory. Omit `-i` when the exact capitalization matters.
+
+Long-run validation on an NVIDIA GeForce RTX 5080 used the original 24-letter case-insensitive workload that previously stopped at batch 50,749. The corrected build reached batch 60,646 (`total 4006292226048`) through seven queue recreations with no watchdog alert and stable 6.73 GiB working memory. After enforcing the threshold for every grid size, a `32x32` queue stress test reached batch 180,224 through twenty-two recreations, all at exact 8,192-batch intervals, with no warning or error. The forced Fermat fallback and all four `BASE`/`DUAL`/`GLV`/`DUAL+GLV` paths also passed `-V` CPU/GPU verification.
 
 ## Validated branch examples
 
@@ -149,6 +181,28 @@ effective candidates/s = raw Mkey/s × candidate multiplier
 | DUAL       |     756.39 |                    2 |                 1512.78 |        1.81x |
 | GLV        |     626.31 |                    3 |                 1878.93 |        2.25x |
 | DUAL + GLV |     488.28 |                    6 |                 2929.68 |        3.50x |
+
+## Effective progress reporting
+
+The included `pattern.c` automatically applies the candidate multiplier to every console progress metric:
+
+| Enabled options                  | Multiplier |
+| -------------------------------- | ---------: |
+| neither                          |         1x |
+| `--dual-negation`                |         2x |
+| `--glv-endo`                     |         3x |
+| `--dual-negation --glv-endo`     |         6x |
+
+The displayed rate, `total`, `Prob`, and `50% in` estimate therefore represent effective private-key candidates. Do not multiply the displayed values again. The raw ECC-point rate remains useful only for low-level benchmark comparisons such as the table above.
+
+The OpenCL engine does not enable dual-negation or GLV for Ethereum or split-key (`-P`) searches. In those cases the progress multiplier remains `1x`, matching the kernel work actually performed.
+
+The probability and target ETA use the effective values:
+
+```text
+Prob = 1 - exp(-effective_count / difficulty)
+ETA(target) = (-difficulty * ln(1 - target) - effective_count) / effective_rate
+```
 
 Compared with the earlier non-affine-once GLV version, `DUAL + GLV` improved from approximately:
 

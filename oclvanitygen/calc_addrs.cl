@@ -114,6 +114,22 @@
 	__constant bool dual_negation = 0;
 #endif
 
+#ifdef GLV_ENDO
+	__constant bool glv_endo = 1;
+#else
+	__constant bool glv_endo = 0;
+#endif
+
+/*
+ * Branch tag packed into found[1]:
+ *   bit 31    : NEGATED branch (private key = n - k)
+ *   bits 30-29: GLV endomorphism power e in {0,1,2} (key = lambda^e * k)
+ *   bits 28-0 : target table index
+ * NEG_TAG and ENDO_TAG(0) leave the legacy dual-negation encoding intact.
+ */
+#define NEG_TAG     0x80000000U
+#define ENDO_TAG(p) (((uint)(p) & 3u) << 29)
+
 
 #ifdef VCF_CONTRACT
 	__constant bool vcf_contract = 1;
@@ -201,6 +217,17 @@ __constant bignum bn_zero = {{0x0}};
 
 __constant bn_word mont_rr[BN_NWORDS] = { 0xe90a1, 0x7a2, 0x1, 0, };
 __constant bn_word mont_n0[2] = { 0xd2253531, 0xd838091d };
+
+/*
+ * secp256k1 GLV endomorphism constant.
+ *   lambda * (x, y) = (beta * x, y)
+ * beta_mont = beta * 2^256 mod p, stored as little-endian uint[8]
+ * (Montgomery form, so bn_mul_mont(X_normal, beta_mont) yields
+ *  beta*X in normal form). Verified against the curve relation.
+ */
+__constant bn_word beta_mont[BN_NWORDS] = {
+	0x8e81894e, 0x58a4361c, 0x1c4b80af, 0x03fde163,
+	0xd02e3905, 0xf8e98978, 0xbcbb3d53, 0x7a4a36ae };
 
 
 #define bn_is_odd(bn)		(bn.d[0] & 1)
@@ -683,12 +710,51 @@ bn_from_mont(bignum *rb, bignum *b)
  * Modular inversion
  */
 
+#ifndef BN_MOD_INVERSE_MAX_STEPS
+#define BN_MOD_INVERSE_MAX_STEPS 4096U
+#endif
+
+/*
+ * Fixed-work fallback for the binary inverse below.  Convert the raw input
+ * to Montgomery form, exponentiate by p-2, then convert the result back to
+ * the same raw representation returned by bn_mod_inverse().
+ */
+void
+bn_mod_inverse_fermat(bignum *r, bignum *n)
+{
+	bignum acc, base, rr;
+	bn_word exponent;
+	int i, word, bit;
+
+	for (i = 0; i < (int)BN_NWORDS; i++)
+		rr.d[i] = mont_rr[i];
+
+	acc = bn_zero;
+	acc.d[0] = 1;
+	bn_mul_mont(&base, n, &rr);       /* n * R */
+	bn_mul_mont(&acc, &acc, &rr);    /* 1 * R */
+
+	for (word = (int)BN_NWORDS - 1; word >= 0; word--) {
+		exponent = modulus[word];
+		if (word == 0)
+			exponent -= 2;          /* p - 2 */
+		for (bit = (int)BN_WBITS - 1; bit >= 0; bit--) {
+			bn_mul_mont(&acc, &acc, &acc);
+			if ((exponent >> bit) & 1)
+				bn_mul_mont(&acc, &acc, &base);
+		}
+	}
+
+	bn_from_mont(r, &acc);
+}
+
 void
 bn_mod_inverse(bignum *r, bignum *n)
 {
 	bignum a, b, x, y;
 	int shift;
 	bn_word xc, yc;
+	uint steps = 0;
 	for (shift = 0; shift < (int)BN_NWORDS; shift++) {
 		a.d[shift] = modulus[shift];
 		x.d[shift] = 0;
@@ -698,23 +764,31 @@ bn_mod_inverse(bignum *r, bignum *n)
 	x.d[0] = 1;
 	xc = 0;
 	yc = 0;
-	while (!bn_is_zero(b)) {
+	while (!bn_is_zero(b) &&
+	       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 		shift = 0;
-		while (!bn_is_odd(b)) {
+		while (!bn_is_odd(b) &&
+		       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 			if (bn_is_odd(x))
 				xc += bn_uadd_c(&x, &x, modulus);
 			bn_rshift1_2(&x, &b);
 			x.d[7] |= (xc << 31);
 			xc >>= 1;
+			steps++;
 		}
 
-		while (!bn_is_odd(a)) {
+		while (!bn_is_odd(a) &&
+		       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 			if (bn_is_odd(y))
 				yc += bn_uadd_c(&y, &y, modulus);
 			bn_rshift1_2(&y, &a);
 			y.d[7] |= (yc << 31);
 			yc >>= 1;
+			steps++;
 		}
+		if (!bn_is_odd(b) || !bn_is_odd(a) ||
+		    (steps >= BN_MOD_INVERSE_MAX_STEPS))
+			goto fallback;
 
 		if (bn_ucmp_ge(&b, &a)) {
 			xc += yc + bn_uadd(&x, &x, &y);
@@ -723,18 +797,30 @@ bn_mod_inverse(bignum *r, bignum *n)
 			yc += xc + bn_uadd(&y, &y, &x);
 			bn_usub(&a, &a, &b);
 		}
+		steps++;
 	}
+	if (!bn_is_zero(b))
+		goto fallback;
 
 	if (!bn_is_one(a)) {
 		/* no modular inverse */
 		*r = bn_zero;
 	} else {
 		/* Compute y % m as cheaply as possible */
-		while (yc < 0x80000000)
+		while ((yc < 0x80000000) &&
+		       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 			yc -= bn_usub_c(&y, &y, modulus);
+			steps++;
+		}
+		if (yc < 0x80000000)
+			goto fallback;
 		bn_neg(&y);
 		*r = y;
 	}
+	return;
+
+fallback:
+	bn_mod_inverse_fermat(r, n);
 }
 
 /*
@@ -1362,7 +1448,7 @@ heap_invert(__global bn_word *z_heap, int batch)
 }
 
 void
-hash_ec_point(uint *hash_out, __global bn_word *xy, __global bn_word *zip, int negate_y)
+hash_ec_point(uint *hash_out, __global bn_word *xy, __global bn_word *zip, int negate_y, int endo_power)
 {
 	uint hash1[16], hash2[16];
 	bignum c, zi, zzi;
@@ -1389,6 +1475,21 @@ hash_ec_point(uint *hash_out, __global bn_word *xy, __global bn_word *zip, int n
 
 	bn_mul_mont(&c, &c, &zzi);  /* X / Z^2 */
 	bn_from_mont(&c, &c);
+
+	/*
+	 * GLV endomorphism: replace X with (beta^endo_power * X) mod p.
+	 * The endomorphism maps (x, y) -> (beta*x, y), leaving Y untouched,
+	 * so the compressed-prefix parity computed further below stays
+	 * valid. endo_power in {0,1,2}; 0 is the identity (normal point).
+	 */
+	if (endo_power) {
+		bignum betabn;
+#define hash_ec_point_endo_load(i)	betabn.d[i] = beta_mont[i];
+		bn_unroll(hash_ec_point_endo_load);
+		bn_mul_mont(&c, &c, &betabn);            /* X * beta    */
+		if (endo_power > 1)
+			bn_mul_mont(&c, &c, &betabn);    /* X * beta^2  */
+	}
 
 	wh = compressed_address ? 0x00000002 : 0x00000004;  /* POINT_CONVERSION_[UN]COMPRESSED */
 
@@ -1607,7 +1708,7 @@ hash_ec_point_get(__global uint *hashes_out,
 	if (addr_type_eth) {
 		hash_ec_point_eth(hash, points_in, z_heap);
 	} else {
-		hash_ec_point(hash, points_in, z_heap, 0);
+		hash_ec_point(hash, points_in, z_heap, 0, 0);
 	}
 
 	p = get_global_size(0);
@@ -1647,14 +1748,229 @@ hash160_ucmp_g(uint *a, __global uint *bound)
 	return 0;
 }
 
+/*
+ * Byteswap a freshly computed hash160, binary-search the target table,
+ * and record a hit into found[] tagged with `tag`. Returns 1 on match.
+ */
+int
+vg_search_record(__global uint *found, uint *hash,
+		 __global uint *target_table, int ntargets,
+		 uint cellid, uint tag)
+{
+	int high, low, i, p, matched = 0;
+
+#define vg_sr_bswap(j)	hash[j] = bswap32(hash[j]);
+	hash160_unroll(vg_sr_bswap);
+
+	for (high = ntargets - 1, low = 0, i = high >> 1;
+	     high >= low;
+	     i = low + ((high - low) >> 1)) {
+		p = hash160_ucmp_g(hash, &target_table[10*i]);
+		low = (p > 0) ? (i + 1) : low;
+		high = (p < 0) ? (i - 1) : high;
+		if (p == 0) {
+			found[0] = cellid;
+			found[1] = ((uint)i) | tag;
+			matched = 1;
+#define vg_sr_store(j)	found[j+2] = load_be32(hash[j]);
+			hash160_unroll(vg_sr_store);
+			high = -1;
+		}
+	}
+	return matched;
+}
+
+/*
+ * Project (X:Y:Z) -> affine, computing 1/Z^2 and 1/Z^3 ONCE.
+ * Returns affine X in normal (de-Montgomery) form and the parity of Y.
+ * This is the part that the original hash_ec_point recomputed on every
+ * call; with the affine coords cached we only repeat the hashing for
+ * each negation/endomorphism candidate, not the projective inversion.
+ */
+void
+point_affine_xy(bignum *x_out, bignum *y_out, int *oddbit,
+		__global bn_word *xy, __global bn_word *zip)
+{
+	bignum c, zi, zzi;
+
+#define pa_xy_inner_1(i)	zi.d[i] = zip[i*ACCESS_STRIDE];
+	bn_unroll(pa_xy_inner_1);
+
+	bn_mul_mont(&zzi, &zi, &zi);  /* 1 / Z^2 */
+
+#define pa_xy_inner_2(i)	c.d[i] = xy[i*ACCESS_STRIDE];
+	bn_unroll(pa_xy_inner_2);
+
+	bn_mul_mont(&c, &c, &zzi);  /* X / Z^2 */
+	bn_from_mont(&c, &c);
+
+#define pa_xy_inner_x(i)	x_out->d[i] = c.d[i];
+	bn_unroll(pa_xy_inner_x);
+
+	bn_mul_mont(&zzi, &zzi, &zi);  /* 1 / Z^3 */
+
+#define pa_xy_inner_4(i)	c.d[i] = xy[(ACCESS_STRIDE/2) + i*ACCESS_STRIDE];
+	bn_unroll(pa_xy_inner_4);
+
+	bn_mul_mont(&c, &c, &zzi);  /* Y / Z^3 */
+	bn_from_mont(&c, &c);
+
+#define pa_xy_inner_y(i)	y_out->d[i] = c.d[i];
+	bn_unroll(pa_xy_inner_y);
+
+	*oddbit = bn_is_odd(c) ? 1 : 0;
+}
+
+void
+point_affine(bignum *x_out, int *oddbit,
+	     __global bn_word *xy, __global bn_word *zip)
+{
+	bignum ytmp;
+	point_affine_xy(x_out, &ytmp, oddbit, xy, zip);
+}
+
+/*
+ * Hash160 of a compressed pubkey built from an affine X (normal form)
+ * and an explicit prefix parity bit (0 -> 0x02, 1 -> 0x03). Caller
+ * supplies the already-endomorphism-scaled X and chosen parity, so the
+ * negation/endomorphism branches differ only by the cheap inputs here.
+ */
+void
+hash_ec_point_compressed_x(uint *hash_out, bignum *xaff, int oddbit)
+{
+	uint hash1[16], hash2[16];
+	bn_word wh, wl;
+
+	wh = 0x00000002;  /* compressed even-Y prefix */
+
+#define hcx_inner_3(i)				\
+	wl = wh;				\
+	wh = xaff->d[(BN_NWORDS - 1) - i];	\
+	hash1[i] = (wl << 24) | (wh >> 8);
+
+	bn_unroll(hcx_inner_3);
+
+	if (oddbit)
+		hash1[0] |= 0x01000000; /* 0x03 */
+
+	hash1[8] = wh << 24 | 0x800000;
+	hash1[9] = 0;
+	hash1[10] = 0;
+	hash1[11] = 0;
+	hash1[12] = 0;
+	hash1[13] = 0;
+	hash1[14] = 0;
+	hash1[15] = 33 * 8;
+
+	sha2_256_init(hash2);
+	sha2_256_block(hash2, hash1);
+
+#define hcx_inner_6(i)	hash2[i] = bswap32(hash2[i]);
+	hash256_unroll(hcx_inner_6);
+
+	hash2[8] = bswap32(0x80000000);
+	hash2[9] = 0;
+	hash2[10] = 0;
+	hash2[11] = 0;
+	hash2[12] = 0;
+	hash2[13] = 0;
+	hash2[14] = 32 * 8;
+	hash2[15] = 0;
+	ripemd160_init(hash_out);
+	ripemd160_block(hash_out, hash2);
+}
+
+
+void
+bn_mod_neg_field(bignum *r, bignum *a)
+{
+	bignum p;
+
+	if (bn_is_zero((*a))) {
+#define bn_mod_neg_zero(i)	r->d[i] = 0;
+		bn_unroll(bn_mod_neg_zero);
+		return;
+	}
+
+#define bn_mod_neg_load_p(i)	p.d[i] = modulus[i];
+	bn_unroll(bn_mod_neg_load_p);
+	bn_usub(r, &p, a);  /* p - a, valid because 0 < a < p for curve Y */
+}
+
+/*
+ * Hash160 of an uncompressed pubkey built from affine coordinates:
+ *   04 || X || Y
+ * X and Y are expected in normal, de-Montgomery, little-endian bignum form.
+ * This mirrors the original uncompressed path in hash_ec_point(), but lets
+ * the caller supply P, -P, phi(P), -phi(P), phi^2(P), or -phi^2(P) without
+ * recalculating the projective->affine conversion for each candidate.
+ */
+void
+hash_ec_point_uncompressed_xy(uint *hash_out, bignum *xaff, bignum *yaff)
+{
+	uint hash1[16], hash2[16];
+	bn_word wh, wl;
+
+	wh = 0x00000004;  /* uncompressed pubkey prefix */
+
+#define hux_inner_x(i)					\
+	wl = wh;						\
+	wh = xaff->d[(BN_NWORDS - 1) - i];		\
+	hash1[i] = (wl << 24) | (wh >> 8);
+	bn_unroll(hux_inner_x);
+
+#define hux_inner_y(i)					\
+	wl = wh;						\
+	wh = yaff->d[(BN_NWORDS - 1) - i];		\
+	hash1[BN_NWORDS + i] = (wl << 24) | (wh >> 8);
+	bn_unroll(hux_inner_y);
+
+	/* First 64 bytes of 65-byte pubkey */
+	sha2_256_init(hash2);
+	sha2_256_block(hash2, hash1);
+
+	/* Last byte of Y plus SHA-256 padding */
+	hash1[0] = wh << 24 | 0x800000;
+	hash1[1] = 0;
+	hash1[2] = 0;
+	hash1[3] = 0;
+	hash1[4] = 0;
+	hash1[5] = 0;
+	hash1[6] = 0;
+	hash1[7] = 0;
+	hash1[8] = 0;
+	hash1[9] = 0;
+	hash1[10] = 0;
+	hash1[11] = 0;
+	hash1[12] = 0;
+	hash1[13] = 0;
+	hash1[14] = 0;
+	hash1[15] = 65 * 8;
+	sha2_256_block(hash2, hash1);
+
+#define hux_inner_6(i)	hash2[i] = bswap32(hash2[i]);
+	hash256_unroll(hux_inner_6);
+
+	hash2[8] = bswap32(0x80000000);
+	hash2[9] = 0;
+	hash2[10] = 0;
+	hash2[11] = 0;
+	hash2[12] = 0;
+	hash2[13] = 0;
+	hash2[14] = 32 * 8;
+	hash2[15] = 0;
+	ripemd160_init(hash_out);
+	ripemd160_block(hash_out, hash2);
+}
+
 __kernel void
 hash_ec_point_search_prefix(__global uint *found,
 			    __global bn_word *points_in,
 			    __global bn_word *z_heap,
 			    __global uint *target_table, int ntargets)
 {
-	uint hash[5], hash_neg[5];
-	int i, high, low, p, cell, start, matched;
+	uint hash[5];
+	int cell, start, matched;
 
 	cell = ((get_global_id(1) * get_global_size(0)) + get_global_id(0));
 	start = (((cell / ACCESS_STRIDE) * ACCESS_BUNDLE) +
@@ -1665,76 +1981,114 @@ hash_ec_point_search_prefix(__global uint *found,
 		 (cell % (ACCESS_STRIDE/2)));
 	points_in += start;
 
-	/* Complete the coordinates and hash */
-	if (addr_type_eth) {
-		hash_ec_point_eth(hash, points_in, z_heap);
-	} else {
-		hash_ec_point(hash, points_in, z_heap, 0);
-	}
-
-	/*
-	 * Unconditionally byteswap the hash result, because:
-	 * - The byte-level convention of RIPEMD160 is little-endian
-	 * - We are comparing it in big-endian order
-	 */
-#define hash_ec_point_search_prefix_inner_1(i)	\
-	hash[i] = bswap32(hash[i]);
-
-	hash160_unroll(hash_ec_point_search_prefix_inner_1);
-
 	matched = 0;
 
-	/* Binary-search the target table for the hash we just computed */
-	for (high = ntargets - 1, low = 0, i = high >> 1;
-	     high >= low;
-	     i = low + ((high - low) >> 1)) {
-		p = hash160_ucmp_g(hash, &target_table[10*i]);
-		low = (p > 0) ? (i + 1) : low;
-		high = (p < 0) ? (i - 1) : high;
-		if (p == 0) {
-			/* For debugging purposes, write the hash value */
-			found[0] = ((get_global_id(1) * get_global_size(0)) +
-				    get_global_id(0));
-			found[1] = i;
-			matched = 1;
+	if (addr_type_eth) {
+		hash_ec_point_eth(hash, points_in, z_heap);
+		matched = vg_search_record(found, hash, target_table,
+					   ntargets, cell, 0);
+	} else if (!(dual_negation || glv_endo)) {
+		/* Legacy single-candidate path when branch expansion is disabled. */
+		hash_ec_point(hash, points_in, z_heap, 0, 0);
+		matched = vg_search_record(found, hash, target_table,
+					   ntargets, cell, 0);
+	} else {
+		/*
+		 * Full DUAL/GLV path: convert to affine ONCE, then reuse affine
+		 * coordinates across every negation and endomorphism candidate.
+		 *
+		 * Compressed candidates:
+		 *   P        -> 02/03 || X
+		 *   -P       -> 03/02 || X
+		 *   phi(P)   -> 02/03 || beta*X
+		 *   -phi(P)  -> 03/02 || beta*X
+		 *   phi^2(P) -> 02/03 || beta^2*X
+		 *
+		 * Uncompressed candidates:
+		 *   P        -> 04 || X        || Y
+		 *   -P       -> 04 || X        || (p-Y)
+		 *   phi(P)   -> 04 || beta*X   || Y
+		 *   -phi(P)  -> 04 || beta*X   || (p-Y)
+		 *   phi^2(P) -> 04 || beta^2*X || Y
+		 */
+		bignum xaff, yaff, yneg, xb, betabn;
+		int oddy;
 
-#define hash_ec_point_search_prefix_inner_2(i)	\
-			found[i+2] = load_be32(hash[i]);
+		point_affine_xy(&xaff, &yaff, &oddy, points_in, z_heap);
+		if (dual_negation)
+			bn_mod_neg_field(&yneg, &yaff);
 
-			hash160_unroll(hash_ec_point_search_prefix_inner_2);
-			high = -1;
+		if (compressed_address) {
+			/* P (normal) */
+			hash_ec_point_compressed_x(hash, &xaff, oddy);
+			matched = vg_search_record(found, hash, target_table,
+						   ntargets, cell, 0);
+
+			/* -P (negated): same X, flipped parity */
+			if (dual_negation && !matched) {
+				hash_ec_point_compressed_x(hash, &xaff, oddy ^ 1);
+				matched = vg_search_record(found, hash, target_table,
+							   ntargets, cell, NEG_TAG);
+			}
+		} else {
+			/* P (normal), uncompressed */
+			hash_ec_point_uncompressed_xy(hash, &xaff, &yaff);
+			matched = vg_search_record(found, hash, target_table,
+						   ntargets, cell, 0);
+
+			/* -P (negated): same X, Y -> p-Y */
+			if (dual_negation && !matched) {
+				hash_ec_point_uncompressed_xy(hash, &xaff, &yneg);
+				matched = vg_search_record(found, hash, target_table,
+							   ntargets, cell, NEG_TAG);
+			}
 		}
-	}
 
-#if defined(DUAL_NEGATION)
-	if (dual_negation && compressed_address && !addr_type_eth && !matched) {
-		hash_ec_point(hash_neg, points_in, z_heap, 1);
+		if (glv_endo) {
+#define ksp_load_beta(i)	betabn.d[i] = beta_mont[i];
+			bn_unroll(ksp_load_beta);
 
-#define hash_ec_point_search_prefix_neg_inner_1(j)	\
-		hash_neg[j] = bswap32(hash_neg[j]);
+			/* phi(P): X *= beta, Y unchanged */
+			bn_mul_mont(&xb, &xaff, &betabn);
+			if (!matched) {
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yaff);
+				matched = vg_search_record(found, hash,
+						target_table, ntargets, cell,
+						ENDO_TAG(1));
+			}
+			if (dual_negation && !matched) {
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy ^ 1);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yneg);
+				matched = vg_search_record(found, hash,
+						target_table, ntargets, cell,
+						NEG_TAG | ENDO_TAG(1));
+			}
 
-		hash160_unroll(hash_ec_point_search_prefix_neg_inner_1);
-
-		for (high = ntargets - 1, low = 0, i = high >> 1;
-		     high >= low;
-		     i = low + ((high - low) >> 1)) {
-			p = hash160_ucmp_g(hash_neg, &target_table[10*i]);
-			low = (p > 0) ? (i + 1) : low;
-			high = (p < 0) ? (i - 1) : high;
-			if (p == 0) {
-				found[0] = ((get_global_id(1) * get_global_size(0)) +
-					    get_global_id(0));
-				/* High bit marks NEGATED branch. Host must mask it out. */
-				found[1] = ((uint)i) | 0x80000000U;
-
-#define hash_ec_point_search_prefix_neg_inner_2(j)	\
-				found[j+2] = load_be32(hash_neg[j]);
-
-				hash160_unroll(hash_ec_point_search_prefix_neg_inner_2);
-				high = -1;
+			/* phi^2(P): X *= beta again (incremental) */
+			bn_mul_mont(&xb, &xb, &betabn);
+			if (!matched) {
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yaff);
+				matched = vg_search_record(found, hash,
+						target_table, ntargets, cell,
+						ENDO_TAG(2));
+			}
+			if (dual_negation && !matched) {
+				if (compressed_address)
+					hash_ec_point_compressed_x(hash, &xb, oddy ^ 1);
+				else
+					hash_ec_point_uncompressed_xy(hash, &xb, &yneg);
+				matched = vg_search_record(found, hash,
+						target_table, ntargets, cell,
+						NEG_TAG | ENDO_TAG(2));
 			}
 		}
 	}
-#endif
-
 }
