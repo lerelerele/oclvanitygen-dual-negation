@@ -1,6 +1,10 @@
 /*
  * Vanitygen, vanity bitcoin address generator
  * Copyright (C) 2011 <samr7@cs.washington.edu>
+ * Modifications Copyright (C) 2026 Oscar Lobato (lerelerele),
+ * original contributions only. Modified in 2026.
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * Additional attribution term under GNU AGPLv3 section 7(b): see ../NOTICE.
  *
  * Vanitygen is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
@@ -1894,7 +1898,7 @@ bn_mod_neg_field(bignum *r, bignum *a)
 
 #define bn_mod_neg_load_p(i)	p.d[i] = modulus[i];
 	bn_unroll(bn_mod_neg_load_p);
-	bn_usub(r, &p, a);  /* p - a, valid because 0 < a < p for curve Y */
+	bn_usub(r, &p, a);  /* p - a, valid because 0 < a < p */
 }
 
 /*
@@ -2069,8 +2073,9 @@ hash_ec_point_search_prefix(__global uint *found,
 						NEG_TAG | ENDO_TAG(1));
 			}
 
-			/* phi^2(P): X *= beta again (incremental) */
-			bn_mul_mont(&xb, &xb, &betabn);
+			/* beta^2 + beta + 1 = 0, so beta^2*X = -(X + beta*X). */
+			bn_mod_add(&xb, &xaff, &xb);
+			bn_mod_neg_field(&xb, &xb);
 			if (!matched) {
 				if (compressed_address)
 					hash_ec_point_compressed_x(hash, &xb, oddy);
