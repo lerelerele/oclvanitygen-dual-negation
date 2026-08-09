@@ -82,6 +82,18 @@ phi²(P)  -> 04 || beta²·X || Y
 -phi²(P) -> 04 || beta²·X || p-Y
 ```
 
+## Included overlay files
+
+Apply these files over a compatible Vanitygen++ / `oclvanitygen` source tree:
+
+- `oclvanitygen/calc_addrs.cl`
+- `oclvanitygen/oclengine.c`
+- `oclvanitygen/oclvanitygen.c`
+- `oclvanitygen/pattern.h`
+- `oclvanitygen/pattern.c`
+
+`pattern.c` contains the effective-candidate progress accounting described below.
+
 ## Usage
 
 Compressed production mode:
@@ -149,6 +161,28 @@ effective candidates/s = raw Mkey/s × candidate multiplier
 | DUAL       |     756.39 |                    2 |                 1512.78 |        1.81x |
 | GLV        |     626.31 |                    3 |                 1878.93 |        2.25x |
 | DUAL + GLV |     488.28 |                    6 |                 2929.68 |        3.50x |
+
+## Effective progress reporting
+
+The included `pattern.c` automatically applies the candidate multiplier to every console progress metric:
+
+| Enabled options                  | Multiplier |
+| -------------------------------- | ---------: |
+| neither                          |         1x |
+| `--dual-negation`                |         2x |
+| `--glv-endo`                     |         3x |
+| `--dual-negation --glv-endo`     |         6x |
+
+The displayed rate, `total`, `Prob`, and `50% in` estimate therefore represent effective private-key candidates. Do not multiply the displayed values again. The raw ECC-point rate remains useful only for low-level benchmark comparisons such as the table above.
+
+The OpenCL engine does not enable dual-negation or GLV for Ethereum or split-key (`-P`) searches. In those cases the progress multiplier remains `1x`, matching the kernel work actually performed.
+
+The probability and target ETA use the effective values:
+
+```text
+Prob = 1 - exp(-effective_count / difficulty)
+ETA(target) = (-difficulty * ln(1 - target) - effective_count) / effective_rate
+```
 
 Compared with the earlier non-affine-once GLV version, `DUAL + GLV` improved from approximately:
 

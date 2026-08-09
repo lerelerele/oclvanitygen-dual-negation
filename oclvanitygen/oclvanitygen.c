@@ -74,7 +74,7 @@ usage(const char *name)
 "-X <version>  Generate address with the given version\n"
 "-Y <version>  Specify private key version (-X provides public key)\n"
 "-F <format>   Generate address with the given format (pubkey, compressed)\n"
-"--dual-negation  Check compressed P and -P per ECC point; emits n-k for negated hits\n"
+"--dual-negation  Check P and -P per ECC point; emits n-k for negated hits\n"
 "--glv-endo       Also check phi(P) and phi^2(P) via secp256k1 GLV endomorphism\n"
 "-P <pubkey>   Use split-key method with <pubkey> as base public key\n"
 "-e            Encrypt private keys, prompt for password\n"
