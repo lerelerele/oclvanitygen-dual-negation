@@ -120,6 +120,26 @@ Uncompressed investigation mode:
 oclvanitygen.exe -v --dual-negation --glv-endo 1Fe
 ```
 
+## Long-run reliability
+
+The OpenCL worker includes three safeguards for unattended searches:
+
+- The command queue is recreated after every 8,192 submissions. The current pipeline is drained and its final result is checked first, then a fresh key starts on a new queue. This prevents the NVIDIA runtime from accumulating a very long queue/event history, including with small custom grids.
+- OpenCL waits report the active buffer or kernel stage (`buffer write/map/unmap`, `ec_add_grid`, `heap_invert`, or `hash/matcher`) after 10 seconds. A stage that exceeds the default 120-second watchdog exits with a non-zero status instead of hanging forever.
+- The binary modular inverse has a 4,096-step budget. Valid 256-bit inputs need fewer than 1,300 steps; if the budget is ever exhausted, a fixed-work Fermat inversion computes the same result instead of allowing one GPU work item to spin forever.
+
+The watchdog can be adjusted for unusually slow devices or custom grids:
+
+```bash
+oclvanitygen.exe --kernel-timeout 300 -v -F compressed 1Fe
+```
+
+Valid timeout values are 1 through 86,400 seconds. Existing result files are not deleted when the watchdog terminates the process, but the search itself is not checkpointed.
+
+Case-insensitive mode enumerates every upper/lower-case derivative before starting the GPU. It is limited to 24 case-swappable letters to keep shifts, indices, and OpenCL target-buffer sizes within their safe ranges. A 24-letter case-insensitive prefix already creates up to `2^24` derivatives and can consume several gigabytes of host memory. Omit `-i` when the exact capitalization matters.
+
+Long-run validation on an NVIDIA GeForce RTX 5080 used the original 24-letter case-insensitive workload that previously stopped at batch 50,749. The corrected build reached batch 60,646 (`total 4006292226048`) through seven queue recreations with no watchdog alert and stable 6.73 GiB working memory. After enforcing the threshold for every grid size, a `32x32` queue stress test reached batch 180,224 through twenty-two recreations, all at exact 8,192-batch intervals, with no warning or error. The forced Fermat fallback and all four `BASE`/`DUAL`/`GLV`/`DUAL+GLV` paths also passed `-V` CPU/GPU verification.
+
 ## Validated branch examples
 
 The patched version has been validated on NVIDIA RTX 5080 OpenCL with both compressed and uncompressed outputs.

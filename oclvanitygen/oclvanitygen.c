@@ -22,9 +22,11 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <assert.h>
+#include <errno.h>
 
 #include <openssl/ec.h>
 #include <openssl/bn.h>
@@ -76,6 +78,9 @@ usage(const char *name)
 "-F <format>   Generate address with the given format (pubkey, compressed)\n"
 "--dual-negation  Check P and -P per ECC point; emits n-k for negated hits\n"
 "--glv-endo       Also check phi(P) and phi^2(P) via secp256k1 GLV endomorphism\n"
+"--kernel-timeout <seconds>\n"
+"              Abort with a stage diagnostic if an OpenCL operation stalls\n"
+"              (default: 120; valid range: 1-86400)\n"
 "-P <pubkey>   Use split-key method with <pubkey> as base public key\n"
 "-e            Encrypt private keys, prompt for password\n"
 "-E <password> Encrypt private keys with <password> (UNSAFE)\n"
@@ -152,6 +157,7 @@ main(int argc, char **argv)
 	int safe_mode = 0;
 	int dual_negation = 0;
 	int glv_endo = 0;
+	unsigned int kernel_timeout = VG_OCL_DEFAULT_KERNEL_TIMEOUT;
 	vg_context_t *vcp = NULL;
 	vg_ocl_context_t *vocp = NULL;
 	EC_POINT *pubkey_base = NULL;
@@ -175,7 +181,7 @@ main(int argc, char **argv)
 
 	/*
 	 * Long-option pre-scan. This codebase uses getopt(), not getopt_long().
-	 * Remove --dual-negation from argv before getopt() sees it.
+	 * Remove supported long options from argv before getopt() sees them.
 	 */
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--dual-negation")) {
@@ -192,6 +198,33 @@ main(int argc, char **argv)
 			for (j = i; j < argc - 1; j++)
 				argv[j] = argv[j + 1];
 			argc--;
+			i--;
+		}
+		else if (!strcmp(argv[i], "--kernel-timeout")) {
+			char *endptr;
+			unsigned long value;
+			int j;
+
+			if ((i + 1) >= argc) {
+				fprintf(stderr,
+					"Missing value for --kernel-timeout\n");
+				return 1;
+			}
+			errno = 0;
+			endptr = NULL;
+			value = strtoul(argv[i + 1], &endptr, 10);
+			if (errno || !endptr || *endptr ||
+			    (value < 1) || (value > 86400)) {
+				fprintf(stderr,
+					"Invalid --kernel-timeout '%s' "
+					"(expected 1-86400 seconds)\n",
+					argv[i + 1]);
+				return 1;
+			}
+			kernel_timeout = (unsigned int)value;
+			for (j = i; j < argc - 2; j++)
+				argv[j] = argv[j + 2];
+			argc -= 2;
 			i--;
 		}
 	}
@@ -551,6 +584,7 @@ main(int argc, char **argv)
 	vcp->vc_compressed = compressed;
 	vcp->vc_dual_negation = dual_negation;
 	vcp->vc_glv_endo = glv_endo;
+	vcp->vc_kernel_timeout = kernel_timeout;
 	vcp->vc_verbose = verbose;
 	vcp->vc_result_file = result_file;
 	vcp->vc_remove_on_match = remove_on_match;

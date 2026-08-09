@@ -37,6 +37,8 @@
 
 #define VANITYGEN_VERSION "PLUS PLUS v2.01"
 
+#define VG_OCL_DEFAULT_KERNEL_TIMEOUT 120U
+
 #define ADDR_TYPE_ETH -1
 #define PRIV_TYPE_ETH -1
 
@@ -100,6 +102,7 @@ struct _vg_context_s {
 	int			vc_compressed;
 	int			vc_dual_negation;
 	int			vc_glv_endo;
+	unsigned int		vc_kernel_timeout;
 	int			vc_addrtype;
 	int			vc_privtype;
 	unsigned long		vc_npatterns;

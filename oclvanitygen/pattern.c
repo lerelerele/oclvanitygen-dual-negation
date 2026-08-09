@@ -1280,9 +1280,11 @@ vg_prefix_range_sum(vg_prefix_t *vp, BIGNUM *result, BIGNUM *tmp1)
 typedef struct _prefix_case_iter_s {
 	char	ci_prefix[32];
 	char	ci_case_map[32];
-	char	ci_nbits;
-	int	ci_value;
+	unsigned char	ci_nbits;
+	unsigned long	ci_value;
 } prefix_case_iter_t;
+
+#define PREFIX_CASE_MAX_BITS 24
 
 static const unsigned char b58_case_map[256] = {
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1303,14 +1305,14 @@ prefix_case_iter_init(prefix_case_iter_t *cip, const char *pfx)
 	cip->ci_nbits = 0;
 	cip->ci_value = 0;
 	for (i = 0; pfx[i]; i++) {
-		if (i > sizeof(cip->ci_prefix))
+		if (i >= (int)(sizeof(cip->ci_prefix) - 1))
 			return 0;
-		if (!b58_case_map[(int)pfx[i]]) {
+		if (!b58_case_map[(unsigned char)pfx[i]]) {
 			/* Character isn't case-swappable, ignore it */
 			cip->ci_prefix[i] = pfx[i];
 			continue;
 		}
-		if (b58_case_map[(int)pfx[i]] == 2) {
+		if (b58_case_map[(unsigned char)pfx[i]] == 2) {
 			/* Character invalid, but valid in swapped case */
 			cip->ci_prefix[i] = pfx[i] ^ 0x20;
 			continue;
@@ -1472,8 +1474,17 @@ vg_prefix_context_add_patterns(vg_context_t *vcp,
 			/* Case-enumerate the prefix */
 			if (!prefix_case_iter_init(&caseiter, patterns[i])) {
 				fprintf(stderr,
-					"Prefix '%s' is too long, lets try it anyways!\n",
+					"ERROR: Prefix '%s' is too long for "
+					"case-insensitive mode (maximum 31 characters)\n",
 					patterns[i]);
+				continue;
+			}
+			if (caseiter.ci_nbits > PREFIX_CASE_MAX_BITS) {
+				fprintf(stderr,
+					"ERROR: Prefix '%s' has 2^%d case-varied "
+					"derivatives; the safe limit is 2^%d\n",
+					patterns[i], caseiter.ci_nbits,
+					PREFIX_CASE_MAX_BITS);
 				continue;
 			}
 

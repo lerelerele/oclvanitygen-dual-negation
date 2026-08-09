@@ -22,9 +22,12 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <assert.h>
+#include <limits.h>
+#include <time.h>
 
 #include <pthread.h>
 
@@ -85,6 +88,9 @@
 #define MAX_ARG 6
 #define MAX_KERNEL 3
 
+#define VG_OCL_QUEUE_RECYCLE_BATCHES 8192U
+#define VG_OCL_EVENT_WARNING_SECONDS 10U
+
 #define is_pow2(v) (!((v) & ((v)-1)))
 #define round_up_pow2(x, a) (((x) + ((a)-1)) & ~((a)-1))
 
@@ -127,6 +133,7 @@ struct _vg_ocl_context_s {
 	int				voc_ocl_invsize;
 	int				voc_halt;
 	int				voc_dump_done;
+	unsigned long long		voc_batches_submitted;
 };
 
 
@@ -367,6 +374,95 @@ vg_ocl_error(vg_ocl_context_t *vocp, int code, const char *desc)
 
 	if (vocp && vocp->voc_ocldid)
 		vg_ocl_dump_info(vocp);
+}
+
+static unsigned long long
+vg_ocl_now_ms(void)
+{
+#if defined(_WIN32)
+	return (unsigned long long)GetTickCount64();
+#else
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return ((unsigned long long)ts.tv_sec * 1000ULL) +
+		       ((unsigned long long)ts.tv_nsec / 1000000ULL);
+	fprintf(stderr, "FATAL: unable to read a watchdog clock\n");
+	fflush(NULL);
+	exit(EXIT_FAILURE);
+	return 0;
+#endif
+}
+
+static void
+vg_ocl_poll_yield(unsigned long long elapsed_ms)
+{
+#if defined(_WIN32)
+	Sleep((elapsed_ms < 100ULL) ? 0 : 1);
+#else
+	usleep((elapsed_ms < 100ULL) ? 0 : 1000);
+#endif
+}
+
+static int
+vg_ocl_wait_for_event(vg_ocl_context_t *vocp, cl_event ev,
+		      const char *stage)
+{
+	vg_context_t *vcp = vocp->base.vxc_vc;
+	unsigned long long started_ms, elapsed_ms, now_ms;
+	unsigned int next_warning = VG_OCL_EVENT_WARNING_SECONDS;
+	unsigned int timeout = vcp->vc_kernel_timeout;
+	cl_int ret, status;
+
+	if (!timeout)
+		timeout = VG_OCL_DEFAULT_KERNEL_TIMEOUT;
+
+	ret = clFlush(vocp->voc_oclcmdq);
+	if (ret != CL_SUCCESS) {
+		vg_ocl_error(vocp, ret, "clFlush");
+		return 0;
+	}
+
+	started_ms = vg_ocl_now_ms();
+	for (;;) {
+		ret = clGetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS,
+				     sizeof(status), &status, NULL);
+		if (ret != CL_SUCCESS) {
+			vg_ocl_error(vocp, ret, "clGetEventInfo");
+			return 0;
+		}
+		if (status == CL_COMPLETE)
+			return 1;
+		if (status < 0) {
+			fprintf(stderr,
+				"OpenCL stage '%s' failed in batch %llu: ",
+				stage, vocp->voc_batches_submitted);
+			vg_ocl_error(vocp, status, NULL);
+			return 0;
+		}
+
+		now_ms = vg_ocl_now_ms();
+		elapsed_ms = (now_ms >= started_ms) ?
+			     (now_ms - started_ms) : 0;
+		if (elapsed_ms >= ((unsigned long long)timeout * 1000ULL)) {
+			fprintf(stderr,
+				"\nFATAL: OpenCL stage '%s' stalled for %u seconds "
+				"in batch %llu. Terminating instead of waiting "
+				"indefinitely.\n",
+				stage, timeout, vocp->voc_batches_submitted);
+			fflush(NULL);
+			exit(EXIT_FAILURE);
+		}
+		if (elapsed_ms >=
+		    ((unsigned long long)next_warning * 1000ULL)) {
+			fprintf(stderr,
+				"\nWARNING: OpenCL stage '%s' is still running "
+				"after %u seconds (batch %llu)\n",
+				stage, next_warning,
+				vocp->voc_batches_submitted);
+			next_warning += VG_OCL_EVENT_WARNING_SECONDS;
+		}
+		vg_ocl_poll_yield(elapsed_ms);
+	}
 }
 
 static void
@@ -953,6 +1049,15 @@ vg_ocl_init(vg_context_t *vcp, vg_ocl_context_t *vocp, cl_device_id did,
 		vg_ocl_error(vocp, ret, "clCreateCommandQueue");
 		return 0;
 	}
+	if (vcp->vc_verbose > 1) {
+		unsigned int timeout = vcp->vc_kernel_timeout;
+		if (!timeout)
+			timeout = VG_OCL_DEFAULT_KERNEL_TIMEOUT;
+		fprintf(stderr,
+			"OpenCL watchdog: %u seconds; command queue recycle: "
+			"every %u batches\n",
+			timeout, VG_OCL_QUEUE_RECYCLE_BATCHES);
+	}
 
 	if (safe_mode)
 		vocp->voc_quirks &= ~VG_OCL_OPTIMIZATIONS;
@@ -1021,6 +1126,29 @@ vg_ocl_del(vg_ocl_context_t *vocp)
 	pthread_cond_destroy(&vocp->voc_wait);
 	pthread_mutex_destroy(&vocp->voc_lock);
 	vg_exec_context_del(&vocp->base);
+}
+
+static int
+vg_ocl_recreate_command_queue(vg_ocl_context_t *vocp)
+{
+	cl_command_queue oldq = vocp->voc_oclcmdq;
+	cl_command_queue newq;
+	cl_int ret;
+
+	newq = clCreateCommandQueue(vocp->voc_oclctx,
+				    vocp->voc_ocldid, 0, &ret);
+	if (!newq) {
+		vg_ocl_error(vocp, ret, "clCreateCommandQueue(queue recycle)");
+		return 0;
+	}
+
+	vocp->voc_oclcmdq = newq;
+	ret = clReleaseCommandQueue(oldq);
+	if (ret != CL_SUCCESS) {
+		vg_ocl_error(vocp, ret, "clReleaseCommandQueue(queue recycle)");
+		return 0;
+	}
+	return 1;
 }
 
 static int vg_ocl_arg_map[][8] = {
@@ -1102,6 +1230,7 @@ vg_ocl_copyout_arg(vg_ocl_context_t *vocp, int wslot, int arg,
 		   void *buffer, size_t size)
 {
 	cl_int slot, ret;
+	cl_event ev = NULL;
 
 	slot = (wslot < 0) ? 0 : wslot;
 
@@ -1110,17 +1239,22 @@ vg_ocl_copyout_arg(vg_ocl_context_t *vocp, int wslot, int arg,
 
 	ret = clEnqueueWriteBuffer(vocp->voc_oclcmdq,
 				   vocp->voc_args[slot][arg],
-				   CL_TRUE,
+				   CL_FALSE,
 				   0, size,
 				   buffer,
 				   0, NULL,
-				   NULL);
+				   &ev);
 
 	if (ret) {
 		fprintf(stderr, "clEnqueueWriteBuffer(%d): ", arg);
 		vg_ocl_error(vocp, ret, NULL);
 		return 0;
 	}
+	if (!vg_ocl_wait_for_event(vocp, ev, "buffer write")) {
+		clReleaseEvent(ev);
+		return 0;
+	}
+	clReleaseEvent(ev);
 
 	return 1;
 }
@@ -1131,23 +1265,29 @@ vg_ocl_map_arg_buffer(vg_ocl_context_t *vocp, int slot,
 {
 	void *buf;
 	cl_int ret;
+	cl_event ev = NULL;
 
 	assert((slot >= 0) && (slot < MAX_SLOT));
 
 	buf = clEnqueueMapBuffer(vocp->voc_oclcmdq,
 				 vocp->voc_args[slot][arg],
-				 CL_TRUE,
+				 CL_FALSE,
 				 (rw == 2) ? (CL_MAP_READ|CL_MAP_WRITE)
 				           : (rw ? CL_MAP_WRITE : CL_MAP_READ),
 				 0, vocp->voc_arg_size[slot][arg],
 				 0, NULL,
-				 NULL,
+				 &ev,
 				 &ret);
 	if (!buf) {
 		fprintf(stderr, "clEnqueueMapBuffer(%d): ", arg);
 		vg_ocl_error(vocp, ret, NULL);
 		return NULL;
 	}
+	if (!vg_ocl_wait_for_event(vocp, ev, "buffer map")) {
+		clReleaseEvent(ev);
+		return NULL;
+	}
+	clReleaseEvent(ev);
 	return buf;
 }
 
@@ -1171,12 +1311,11 @@ vg_ocl_unmap_arg_buffer(vg_ocl_context_t *vocp, int slot,
 		return;
 	}
 
-	ret = clWaitForEvents(1, &ev);
-	clReleaseEvent(ev);
-	if (ret != CL_SUCCESS) {
-		fprintf(stderr, "clWaitForEvent(clUnmapMemObject,%d): ", arg);
-		vg_ocl_error(vocp, ret, NULL);
+	if (!vg_ocl_wait_for_event(vocp, ev, "buffer unmap")) {
+		clReleaseEvent(ev);
+		return;
 	}
+	clReleaseEvent(ev);
 }
 
 int
@@ -1285,12 +1424,11 @@ vg_ocl_kernel_start(vg_ocl_context_t *vocp, int slot, int ncol, int nrow,
 		return 0;
 	}
 
-	ret = clWaitForEvents(1, &ev);
-	clReleaseEvent(ev);
-	if (ret != CL_SUCCESS) {
-		vg_ocl_error(vocp, ret, "clWaitForEvents(NDRange,0)");
+	if (!vg_ocl_wait_for_event(vocp, ev, "ec_add_grid")) {
+		clReleaseEvent(ev);
 		return 0;
 	}
+	clReleaseEvent(ev);
 
 	if (vocp->voc_verify_func[0] &&
 	    !(vocp->voc_verify_func[0])(vocp, slot)) {
@@ -1309,12 +1447,11 @@ vg_ocl_kernel_start(vg_ocl_context_t *vocp, int slot, int ncol, int nrow,
 		return 0;
 	}
 
-	ret = clWaitForEvents(1, &ev);
-	clReleaseEvent(ev);
-	if (ret != CL_SUCCESS) {
-		vg_ocl_error(vocp, ret, "clWaitForEvents(NDRange,1)");
+	if (!vg_ocl_wait_for_event(vocp, ev, "heap_invert")) {
+		clReleaseEvent(ev);
 		return 0;
 	}
+	clReleaseEvent(ev);
 
 	if (vocp->voc_verify_func[1] &&
 	    !(vocp->voc_verify_func[1])(vocp, slot)) {
@@ -1341,17 +1478,14 @@ static int
 vg_ocl_kernel_wait(vg_ocl_context_t *vocp, int slot)
 {
 	cl_event ev;
-	cl_int ret;
 
 	ev = vocp->voc_oclkrnwait[slot];
 	vocp->voc_oclkrnwait[slot] = NULL;
 	if (ev) {
-		ret = clWaitForEvents(1, &ev);
+		int ok = vg_ocl_wait_for_event(vocp, ev, "hash/matcher");
 		clReleaseEvent(ev);
-		if (ret != CL_SUCCESS) {
-			vg_ocl_error(vocp, ret, "clWaitForEvents(NDRange,e)");
+		if (!ok)
 			return 0;
-		}
 	}
 	return 1;
 }
@@ -1598,14 +1732,25 @@ vg_ocl_prefix_rekey(vg_ocl_context_t *vocp)
 	}
 
 	if (vocp->voc_pattern_rewrite) {
+		size_t target_bytes;
+
 		/* Count number of range records */
 		i = vg_context_addr_sort(vcp, NULL);
 		if (!i)
 			return 0;
+		if (i > (INT_MAX / 40)) {
+			fprintf(stderr,
+				"ERROR: OpenCL prefix matcher has too many "
+				"target ranges (%d; maximum %d)\n",
+				i, INT_MAX / 40);
+			return -1;
+		}
+		target_bytes = (size_t)i * 40U;
 
 		if (i > vocp->voc_pattern_alloc) {
 			/* (re)allocate target buffer */
-			if (!vg_ocl_kernel_arg_alloc(vocp, -1, 5, 40 * i, 0))
+			if (!vg_ocl_kernel_arg_alloc(vocp, -1, 5,
+					     target_bytes, 0))
 				return -1;
 			vocp->voc_pattern_alloc = i;
 		}
@@ -2230,6 +2375,7 @@ vg_opencl_loop(vg_exec_context_t *arg)
 	int slot, nslots;
 	int slot_busy = 0, slot_done = 0, halt = 0;
 	int c = 0, output_interval = 1000;
+	unsigned int queue_batches = 0;
 
 	struct timeval tvstart;
 
@@ -2424,7 +2570,6 @@ regen_key:
 
 	while (1) {
 		if (slot_done) {
-			assert(rekey_at > 0);
 			slot_done = 0;
 
 			/* Call the result check function */
@@ -2461,7 +2606,8 @@ regen_key:
 		if (halt)
 			break;
 
-		if ((npoints + round) < rekey_at) {
+		if ((queue_batches < VG_OCL_QUEUE_RECYCLE_BATCHES) &&
+		    ((npoints + round) < rekey_at)) {
 			if (npoints > 1) {
 				/* Move the row increments forward */
 				for (i = 0; i < nrows; i++) {
@@ -2506,6 +2652,8 @@ regen_key:
 			}
 
 			vocp->voc_ocl_slot = slot;
+			vocp->voc_batches_submitted++;
+			queue_batches++;
 			pthread_cond_signal(&vocp->voc_wait);
 			pthread_mutex_unlock(&vocp->voc_lock);
 
@@ -2523,12 +2671,44 @@ regen_key:
 							  &vocp->voc_lock);
 				}
 				pthread_mutex_unlock(&vocp->voc_lock);
+				slot = (slot + nslots - 1) % nslots;
 				slot_busy = 0;
 				slot_done = 1;
 			}
 
-			if (!rekey_at ||
-			    (!slot_done && ((npoints + round) >= rekey_at)))
+			if (queue_batches >= VG_OCL_QUEUE_RECYCLE_BATCHES) {
+				/* Check the final completed slot before rekeying. */
+				if (slot_done)
+					continue;
+				{
+					unsigned int recycled_batches = queue_batches;
+					int reset_ok;
+
+					pthread_mutex_lock(&vocp->voc_lock);
+					assert(vocp->voc_ocl_slot == -1);
+					for (i = 0; i < nslots; i++)
+						assert(vocp->voc_oclkrnwait[i] == NULL);
+					reset_ok =
+						vg_ocl_recreate_command_queue(vocp);
+					pthread_mutex_unlock(&vocp->voc_lock);
+					if (!reset_ok) {
+						halt = 1;
+						break;
+					}
+					queue_batches = 0;
+					if (vcp->vc_verbose > 1)
+						fprintf(stderr,
+							"OpenCL command queue recycled "
+							"after %u batches "
+							"(total batches: %llu)\n",
+							recycled_batches,
+							vocp->voc_batches_submitted);
+				}
+				goto l_rekey;
+			}
+
+			if (!slot_done &&
+			    (!rekey_at || ((npoints + round) >= rekey_at)))
 				goto l_rekey;
 		}
 	}
@@ -3065,4 +3245,3 @@ vg_ocl_context_free(vg_ocl_context_t *vocp)
 	vg_ocl_del(vocp);
 	free(vocp);
 }
-

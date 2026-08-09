@@ -710,12 +710,51 @@ bn_from_mont(bignum *rb, bignum *b)
  * Modular inversion
  */
 
+#ifndef BN_MOD_INVERSE_MAX_STEPS
+#define BN_MOD_INVERSE_MAX_STEPS 4096U
+#endif
+
+/*
+ * Fixed-work fallback for the binary inverse below.  Convert the raw input
+ * to Montgomery form, exponentiate by p-2, then convert the result back to
+ * the same raw representation returned by bn_mod_inverse().
+ */
+void
+bn_mod_inverse_fermat(bignum *r, bignum *n)
+{
+	bignum acc, base, rr;
+	bn_word exponent;
+	int i, word, bit;
+
+	for (i = 0; i < (int)BN_NWORDS; i++)
+		rr.d[i] = mont_rr[i];
+
+	acc = bn_zero;
+	acc.d[0] = 1;
+	bn_mul_mont(&base, n, &rr);       /* n * R */
+	bn_mul_mont(&acc, &acc, &rr);    /* 1 * R */
+
+	for (word = (int)BN_NWORDS - 1; word >= 0; word--) {
+		exponent = modulus[word];
+		if (word == 0)
+			exponent -= 2;          /* p - 2 */
+		for (bit = (int)BN_WBITS - 1; bit >= 0; bit--) {
+			bn_mul_mont(&acc, &acc, &acc);
+			if ((exponent >> bit) & 1)
+				bn_mul_mont(&acc, &acc, &base);
+		}
+	}
+
+	bn_from_mont(r, &acc);
+}
+
 void
 bn_mod_inverse(bignum *r, bignum *n)
 {
 	bignum a, b, x, y;
 	int shift;
 	bn_word xc, yc;
+	uint steps = 0;
 	for (shift = 0; shift < (int)BN_NWORDS; shift++) {
 		a.d[shift] = modulus[shift];
 		x.d[shift] = 0;
@@ -725,23 +764,31 @@ bn_mod_inverse(bignum *r, bignum *n)
 	x.d[0] = 1;
 	xc = 0;
 	yc = 0;
-	while (!bn_is_zero(b)) {
+	while (!bn_is_zero(b) &&
+	       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 		shift = 0;
-		while (!bn_is_odd(b)) {
+		while (!bn_is_odd(b) &&
+		       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 			if (bn_is_odd(x))
 				xc += bn_uadd_c(&x, &x, modulus);
 			bn_rshift1_2(&x, &b);
 			x.d[7] |= (xc << 31);
 			xc >>= 1;
+			steps++;
 		}
 
-		while (!bn_is_odd(a)) {
+		while (!bn_is_odd(a) &&
+		       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 			if (bn_is_odd(y))
 				yc += bn_uadd_c(&y, &y, modulus);
 			bn_rshift1_2(&y, &a);
 			y.d[7] |= (yc << 31);
 			yc >>= 1;
+			steps++;
 		}
+		if (!bn_is_odd(b) || !bn_is_odd(a) ||
+		    (steps >= BN_MOD_INVERSE_MAX_STEPS))
+			goto fallback;
 
 		if (bn_ucmp_ge(&b, &a)) {
 			xc += yc + bn_uadd(&x, &x, &y);
@@ -750,18 +797,30 @@ bn_mod_inverse(bignum *r, bignum *n)
 			yc += xc + bn_uadd(&y, &y, &x);
 			bn_usub(&a, &a, &b);
 		}
+		steps++;
 	}
+	if (!bn_is_zero(b))
+		goto fallback;
 
 	if (!bn_is_one(a)) {
 		/* no modular inverse */
 		*r = bn_zero;
 	} else {
 		/* Compute y % m as cheaply as possible */
-		while (yc < 0x80000000)
+		while ((yc < 0x80000000) &&
+		       (steps < BN_MOD_INVERSE_MAX_STEPS)) {
 			yc -= bn_usub_c(&y, &y, modulus);
+			steps++;
+		}
+		if (yc < 0x80000000)
+			goto fallback;
 		bn_neg(&y);
 		*r = y;
 	}
+	return;
+
+fallback:
+	bn_mod_inverse_fermat(r, n);
 }
 
 /*
